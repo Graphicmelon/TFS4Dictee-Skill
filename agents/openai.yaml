@@ -1,0 +1,4 @@
+interface:
+  display_name: "TFS4Dictee-Skill"
+  short_description: "将法语原文制成四遍听写音频，中间两遍按意群停顿并念出标点"
+  default_prompt: "使用 $tfs4dictee-skill 将下面的法语原文制成法语专业四级听写音频，并统计费用。"
