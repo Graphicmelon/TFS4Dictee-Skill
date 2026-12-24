@@ -1,4 +1,6 @@
-# TFS4Dictee-Skill · 法语专四听写
+<img src="assets/banner.svg" alt="TFS4Dictee：原文交给 AI，笔留给你。把法语原文变成专四听写音频的 Agent Skill" width="100%">
+
+# TFS4Dictee-Skill
 
 把法语原文交给 AI 助手，它会做成法语专业四级（TFS-4）形式的听写 MP3。每题读四遍：先常速通读，再慢读两遍，最后常速通读一遍。
 
