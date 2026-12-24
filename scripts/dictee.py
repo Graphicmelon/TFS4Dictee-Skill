@@ -16,6 +16,9 @@ STYLES = {
  'slow':'Slow careful French dictation at 65 percent speed. Keep each word group connected. Pronounce every written word including punctuation names distinctly. Leave a long silence between groups. Do not add or change any words.'}
 BASE = 'Native teacher from Paris, standard French, calm clear voice, precise vowels and natural liaisons. '
 RATE = 24000
+ENDINGS = ('point','point d’interrogation','point d’exclamation','points de suspension')
+MARK = r'<\d+(?:\.\d+)?>'  # <8> means "pause 8 s here"
+
 
 def check(ok, message):
     if not ok:
@@ -36,22 +39,52 @@ def credential(source):
     finally:
         lib.SecKeychainItemFreeContent(None,ptr)
 
+def seconds(mark):
+    value=float(mark[1:-1])
+    check(0<value<=60,f'Pause {mark} must be above 0 and at most 60 seconds')
+    return value
+
 def groups(q):
+    """Return [text, pause] pairs. A pause of None lets wait() estimate it."""
     text=q['text'].strip()
     check(text and not re.search(r'[<>|]',text),'Empty text or reserved TTS markup')
+    parts=[]
     if 'spoken' in q:
-        parts=q['spoken']
-        check(isinstance(parts,list) and all(isinstance(x,str) and x.strip() and not re.search(r'[<>|]',x) for x in parts),'Invalid spoken groups')
+        check(isinstance(q['spoken'],list),'spoken must be a list of strings')
+        for x in q['spoken']:
+            m=re.fullmatch(rf'\s*([^<>|]*[^<>|\s])\s*({MARK})?\s*',x) if isinstance(x,str) else None
+            check(m,f'Invalid spoken group {x!r}. Use plain text, optionally ending in a pause such as <8>')
+            parts.append([m[1],seconds(m[2]) if m[2] else None])
     else:
         raw=q.get('groups',text)
-        norm=lambda t: re.sub(r'[ \t]+',' ',t.strip())
-        check(norm(raw.replace('|',' '))==norm(text),'Grouping changed original words or punctuation')
+        def norm(t):
+            t=re.sub(r'[ \t]+',' ',t.strip())
+            return re.sub(r' ?(\n) ?| (?=[.,;:!?…»)])',r'\1',t)
+        check(norm(re.sub(rf'\||{MARK}',' ',raw))==norm(text),'Grouping changed original words or punctuation. Only insert | or a pause such as <8>')
         raw=raw.replace('...','…').replace('“','«').replace('”','»')
         check('"' not in raw,'Use spoken for straight quotes')
-        chunks=re.split(r'([|\n;?!…«»()—–]|(?<!\d)[,.:]|[,.:](?!\d))',raw)
-        parts=[PUNCT.get(x,x.strip()) for x in chunks if x=='\n' or (x.strip() and x!='|')]
-    check(parts and parts.count('à la ligne')==text.count('\n'),'Check paragraph cues')
+        for x in re.split(rf'({MARK}|[|\n;?!…«»()—–]|(?<!\d)[,.:]|[,.:](?!\d))',raw):
+            if re.fullmatch(MARK,x):
+                check(parts,f'Put {x} after the words it follows')
+                parts[-1][1]=seconds(x)
+            elif x=='\n' or (x.strip() and x!='|'):
+                parts.append([PUNCT.get(x,x.strip()),None])
+    check(parts and sum(x=='à la ligne' for x,_ in parts)==text.count('\n'),'Check paragraph cues')
     return parts
+
+def wait(part):
+    """Writing time after a group. The estimate only sees length, so the plan can override it."""
+    text,pause=part
+    if pause is not None:
+        return pause
+    text=text.replace("'",'’')
+    if text=='à la ligne':
+        return 3
+    if text in ENDINGS:
+        return 2
+    if text in PUNCT.values():
+        return 1.4
+    return min(10,max(3,1+len(text)*.22))  # about 1 s to react, then 4-5 letters per second
 
 def plan(questions):
     for i,q in enumerate(questions,1):
@@ -115,10 +148,11 @@ def charge(model,body,result,seconds):
     return dict(date=str(today),model=model,seconds=seconds,input_tokens=a,output_tokens=b,
                 estimated_tokens=estimated,usd_per_million=[cost_in,cost_out],usd=(a*cost_in+b*cost_out)/1e6)
 
-def extend(raw,parts):
+def extend(raw,batch):
     """Extend quiet intervals without cutting into words. Flag ambiguous boundaries."""
-    if len(parts)==1:
+    if len(batch)==1:
         return raw
+    parts=[x for x,_ in batch]
     samples=array.array('h',raw)
     step=RATE//100
     gaps=[]
@@ -137,29 +171,29 @@ def extend(raw,parts):
     if len(gaps)>count and gaps[count][0]>.8*gaps[count-1][0]:
         print('Review possible ambiguous pauses:',parts)
     cuts=sorted((pos,width) for width,pos in gaps[:count])
-    for x,(pos,width) in reversed(list(zip(parts,cuts))):
-        wait=3 if x=='à la ligne' else 1.4 if x in PUNCT.values() else min(6,max(3,1+len(x)*.22))
-        samples[pos:pos]=array.array('h',[0])*max(0,round(wait*RATE)-width)
+    for part,(pos,width) in reversed(list(zip(batch,cuts))):
+        samples[pos:pos]=array.array('h',[0])*max(0,round(wait(part)*RATE)-width)
     return samples.tobytes()
 
 def slow_read(parts,clip):
+    # Batch text is part of the cache key. Changing how it is built re-bills existing projects.
     batches=[]
     current=[]
-    for j,x in enumerate(parts):
-        current.append(x)
-        if (x in ('point','point d’interrogation','point d’exclamation','points de suspension','à la ligne')
-            and (j+1==len(parts) or parts[j+1] not in PUNCT.values())) or len(current)>=12:
+    for j,part in enumerate(parts):
+        current.append(part)
+        if (part[0] in (*ENDINGS,'à la ligne')
+            and (j+1==len(parts) or parts[j+1][0] not in PUNCT.values())) or len(current)>=12:
             batches.append(current)
             current=[]
     if current:
         batches.append(current)
     data=[]
     for batch in batches:
-        if data:
-            data.append(bytes(round((3 if previous=='à la ligne' else 2)*RATE)*2))
-        raw=clip('slow',' <long pause> '.join(batch))
+        raw=clip('slow',' <long pause> '.join(x for x,_ in batch))
         data.append(extend(raw,batch))
-        previous=batch[-1]
+        # The very last group is followed by the gap between readings, so only an explicit pause adds to it.
+        pause=batch[-1][1] or 0 if batch is batches[-1] else wait(batch[-1])
+        data.append(bytes(round(pause*RATE)*2))
     return b''.join(data)
 
 def render(items,clip,out,cache):
@@ -193,12 +227,12 @@ def render(items,clip,out,cache):
     return start
 
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument('plan',type=Path,nargs='?')
-    parser.add_argument('--out',type=Path,default=Path('outputs'))
-    parser.add_argument('--preview',action='store_true')
-    parser.add_argument('--settings',action='store_true')
-    parser.add_argument('--configure',nargs=2,metavar=('MODEL','SOURCE'))
+    parser=argparse.ArgumentParser(description='Four-pass French dictation from a JSON plan (Gemini TTS + ffmpeg).')
+    parser.add_argument('plan',type=Path,nargs='?',help='JSON plan, see references/production.md')
+    parser.add_argument('--out',type=Path,default=Path('outputs'),help='output folder')
+    parser.add_argument('--preview',action='store_true',help='print the script and pauses, free, no API call')
+    parser.add_argument('--settings',action='store_true',help='show saved model and key source')
+    parser.add_argument('--configure',nargs=2,metavar=('MODEL','SOURCE'),help='lite|flash, then env|mac')
     args=parser.parse_args()
     if args.configure:
         model,source=args.configure
@@ -215,7 +249,8 @@ def main():
     check(items,'Empty plan')
     if args.preview:
         for h,n,s in items:
-            print(h,*n,' / '.join(s),sep='\n')
+            shown=[f'{x[0]} ({wait(x):.1f}s)' for x in s[:-1]]+[s[-1][0]+(f' ({s[-1][1]:.1f}s)' if s[-1][1] else '')]
+            print(h,*n,' / '.join(shown),sep='\n')
         return
     check(cfg.get('model') in MODELS and cfg.get('source') in ('env','mac'),'Configure first')
     check(shutil.which('ffmpeg'),'Install ffmpeg')
